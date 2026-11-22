@@ -6,6 +6,7 @@ import {
   OPENCHAMBER_SERVICE_DATA_DIR,
   createServiceHost,
 } from "@openchamber/sdk";
+import { createBasicAuthStore, runBasicAuthCommand } from "./basic-auth.js";
 import { createBrowserManager } from "./browser-manager.js";
 import { createBrowserRuntime } from "./browser-runtime.js";
 import { removeAbandonedProfiles } from "./chrome-process.js";
@@ -43,17 +44,30 @@ export const startService = async ({ env = process.env, configPath, runtime } = 
     dataDir: env[OPENCHAMBER_SERVICE_DATA_DIR],
     devServers,
   });
+  // The intake route and config.json's credentials are shared; credentials the
+  // user hands over belong to the scope whose page asked, and go when it closes.
+  // Without either in config.json, no tab pauses its documents for it.
+  const basicAuth = createBasicAuthStore({
+    entries: config.basicAuth,
+    handover: config.basicAuthHandover,
+  });
+  // A desktop host runs the service with its own Electron binary, which would
+  // start the app instead of the command; plain `node` is the fallback.
+  const nodePath = /^node(\.exe)?$/i.test(path.basename(process.execPath))
+    ? process.execPath
+    : "node";
+  const authCommand = { nodePath, entryPath: fileURLToPath(import.meta.url) };
   const browserRuntime =
     runtime ??
     createBrowserManager({
-      createRuntime: profiles
-        ? (context) =>
-            createBrowserRuntime({
-              ...config,
-              devServers,
-              profile: profiles.acquire(context.directory),
-            })
-        : () => createBrowserRuntime({ ...config, devServers }),
+      createRuntime: (context) =>
+        createBrowserRuntime({
+          ...config,
+          devServers,
+          ...(profiles ? { profile: profiles.acquire(context.directory) } : {}),
+          basicAuth: basicAuth.enabled ? basicAuth.scope() : null,
+          authCommand,
+        }),
       ...(marks ? { onSessionsChanged: (sessionIds) => marks.sync(sessionIds) } : {}),
       ...(config.idleMinutes ? { idleMs: config.idleMinutes * 60_000 } : {}),
       ...(config.maxScopes ? { maxScopes: config.maxScopes } : {}),
@@ -63,8 +77,11 @@ export const startService = async ({ env = process.env, configPath, runtime } = 
     token,
     port: readPort(env.OPENCHAMBER_SERVICE_PORT),
     profiles,
+    // The intake route exists only while the hand-over is on.
+    basicAuth: config.basicAuthHandover ? basicAuth : null,
   });
-  await service.listen();
+  const address = await service.listen();
+  if (address) basicAuth.setIntakeBase(`http://${address.host}:${address.port}`);
   return service;
 };
 
@@ -85,7 +102,17 @@ const samePath = (left, right) => {
 const isMain =
   Boolean(process.argv[1]) && samePath(process.argv[1], fileURLToPath(import.meta.url));
 
-if (isMain) {
+if (isMain && process.argv[2] === "basic-auth") {
+  void runBasicAuthCommand(process.argv.slice(3)).then(
+    (code) => {
+      process.exitCode = code;
+    },
+    (error) => {
+      console.error(error?.message ?? error);
+      process.exitCode = 1;
+    },
+  );
+} else if (isMain) {
   startService()
     .then((service) => {
       let stopping = false;
