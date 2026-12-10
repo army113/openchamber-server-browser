@@ -10,6 +10,23 @@ import path from "node:path";
 export const BASIC_AUTH_PATH_PREFIX = "/basic-auth/";
 export const BASIC_AUTH_USERNAME_ENV = "SERVER_BROWSER_USERNAME";
 export const BASIC_AUTH_PASSWORD_ENV = "SERVER_BROWSER_PASSWORD";
+
+// The env names that carry one origin's credentials. openchamber_secret can
+// keep a secret under its env name, so a shared name would hand one site's
+// password to the next site that asks. The suffix is the first 32 hex
+// characters of the origin's SHA-256, which keeps each name under 64 characters.
+export const basicAuthEnvNames = (origin) => {
+  const suffix = crypto
+    .createHash("sha256")
+    .update(origin)
+    .digest("hex")
+    .slice(0, 32)
+    .toUpperCase();
+  return {
+    username: `${BASIC_AUTH_USERNAME_ENV}_${suffix}`,
+    password: `${BASIC_AUTH_PASSWORD_ENV}_${suffix}`,
+  };
+};
 const CHALLENGE_TTL_MS = 15 * 60_000;
 const MAX_CHALLENGES = 32;
 const FIELD_MAX = 1_024;
@@ -150,7 +167,8 @@ export const createBasicAuthStore = ({
       prune();
       const challenge = challenges.get(id);
       if (!challenge || challenge.owner.closed) return null;
-      const { username, password } = body ?? {};
+      const { origin, username, password } = body ?? {};
+      if (origin !== challenge.origin) return null;
       if (typeof username !== "string" || typeof password !== "string") return null;
       if (username.length === 0 || username.length > FIELD_MAX || password.length > FIELD_MAX)
         return null;
@@ -168,17 +186,20 @@ export const authNoticeText = ({ origin, intakeUrl, nodePath, entryPath, rejecte
     ? `${origin} refused the username and password the browser had.`
     : `${origin} asks for a username and password (HTTP authentication), and the browser has none for it.`;
   if (!intakeUrl) return `${first} Add it to basicAuth in the extension's config.json.`;
+  const env = basicAuthEnvNames(origin);
   return (
     `${first} Ask the user for them with the openchamber_secret tool, action secret.run: program ${JSON.stringify(nodePath)}, ` +
-    `args ${JSON.stringify([entryPath, "basic-auth", intakeUrl])}, inputs with env ${BASIC_AUTH_USERNAME_ENV} and ${BASIC_AUTH_PASSWORD_ENV}. ` +
+    `args ${JSON.stringify([entryPath, "basic-auth", origin, intakeUrl])}, inputs with env ${env.username} and ${env.password}. ` +
     "Then open the page again. Never ask for the password in the chat."
   );
 };
 
-// `node service/main.js basic-auth <intake url>`: what secret.run runs. It
-// reads the credentials from its environment and hands them to the service.
+// `node service/main.js basic-auth <origin> <intake url>`: what secret.run
+// runs. It reads the origin's credentials from its environment and hands them
+// to the service, which refuses them unless the address was made for that origin.
 export const runBasicAuthCommand = async (args, env = process.env) => {
-  const [intakeUrl] = args;
+  const [originArg, intakeUrl] = args;
+  const origin = originOf(originArg);
   let url;
   try {
     url = new URL(intakeUrl);
@@ -186,24 +207,29 @@ export const runBasicAuthCommand = async (args, env = process.env) => {
     url = null;
   }
   if (
+    !origin ||
+    origin !== originArg ||
     !url ||
     url.protocol !== "http:" ||
     url.hostname !== "127.0.0.1" ||
     !url.pathname.startsWith(BASIC_AUTH_PATH_PREFIX)
   ) {
-    console.error("Usage: basic-auth <the http://127.0.0.1 address from the browser notice>");
+    console.error(
+      "Usage: basic-auth <origin> <the http://127.0.0.1 address from the browser notice>",
+    );
     return 2;
   }
-  const username = env[BASIC_AUTH_USERNAME_ENV];
-  const password = env[BASIC_AUTH_PASSWORD_ENV] ?? "";
+  const names = basicAuthEnvNames(origin);
+  const username = env[names.username];
+  const password = env[names.password] ?? "";
   if (!username) {
-    console.error(`${BASIC_AUTH_USERNAME_ENV} is empty`);
+    console.error(`${names.username} is empty`);
     return 2;
   }
   const response = await fetch(url, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ username, password }),
+    body: JSON.stringify({ origin, username, password }),
   }).catch((error) => ({ ok: false, status: 0, error }));
   if (response.ok) {
     console.log("The browser has the credentials. Open the page again.");
@@ -211,7 +237,7 @@ export const runBasicAuthCommand = async (args, env = process.env) => {
   }
   console.error(
     response.status === 404
-      ? "That address expired or was used. Open the page again for a new one."
+      ? "That address expired, was used, or is for another origin. Open the page again for a new one."
       : `The browser service did not answer (${response.status || response.error?.message}).`,
   );
   return 1;

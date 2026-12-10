@@ -536,6 +536,13 @@ var readSurfaceResizeRequest = (body) => {
 var BASIC_AUTH_PATH_PREFIX = "/basic-auth/";
 var BASIC_AUTH_USERNAME_ENV = "SERVER_BROWSER_USERNAME";
 var BASIC_AUTH_PASSWORD_ENV = "SERVER_BROWSER_PASSWORD";
+var basicAuthEnvNames = (origin) => {
+	const suffix = crypto.createHash("sha256").update(origin).digest("hex").slice(0, 32).toUpperCase();
+	return {
+		username: `${BASIC_AUTH_USERNAME_ENV}_${suffix}`,
+		password: `${BASIC_AUTH_PASSWORD_ENV}_${suffix}`
+	};
+};
 var CHALLENGE_TTL_MS = 9e5;
 var MAX_CHALLENGES = 32;
 var FIELD_MAX = 1024;
@@ -649,7 +656,8 @@ var createBasicAuthStore = ({ entries = [], handover = false, now = () => Date.n
 			prune();
 			const challenge = challenges.get(id);
 			if (!challenge || challenge.owner.closed) return null;
-			const { username, password } = body ?? {};
+			const { origin, username, password } = body ?? {};
+			if (origin !== challenge.origin) return null;
 			if (typeof username !== "string" || typeof password !== "string") return null;
 			if (username.length === 0 || username.length > FIELD_MAX || password.length > FIELD_MAX) return null;
 			challenges.delete(id);
@@ -664,34 +672,39 @@ var createBasicAuthStore = ({ entries = [], handover = false, now = () => Date.n
 var authNoticeText = ({ origin, intakeUrl, nodePath, entryPath, rejected }) => {
 	const first = rejected ? `${origin} refused the username and password the browser had.` : `${origin} asks for a username and password (HTTP authentication), and the browser has none for it.`;
 	if (!intakeUrl) return `${first} Add it to basicAuth in the extension's config.json.`;
+	const env = basicAuthEnvNames(origin);
 	return `${first} Ask the user for them with the openchamber_secret tool, action secret.run: program ${JSON.stringify(nodePath)}, args ${JSON.stringify([
 		entryPath,
 		"basic-auth",
+		origin,
 		intakeUrl
-	])}, inputs with env ${BASIC_AUTH_USERNAME_ENV} and ${BASIC_AUTH_PASSWORD_ENV}. Then open the page again. Never ask for the password in the chat.`;
+	])}, inputs with env ${env.username} and ${env.password}. Then open the page again. Never ask for the password in the chat.`;
 };
 var runBasicAuthCommand = async (args, env = process.env) => {
-	const [intakeUrl] = args;
+	const [originArg, intakeUrl] = args;
+	const origin = originOf$1(originArg);
 	let url;
 	try {
 		url = new URL(intakeUrl);
 	} catch {
 		url = null;
 	}
-	if (!url || url.protocol !== "http:" || url.hostname !== "127.0.0.1" || !url.pathname.startsWith("/basic-auth/")) {
-		console.error("Usage: basic-auth <the http://127.0.0.1 address from the browser notice>");
+	if (!origin || origin !== originArg || !url || url.protocol !== "http:" || url.hostname !== "127.0.0.1" || !url.pathname.startsWith("/basic-auth/")) {
+		console.error("Usage: basic-auth <origin> <the http://127.0.0.1 address from the browser notice>");
 		return 2;
 	}
-	const username = env[BASIC_AUTH_USERNAME_ENV];
-	const password = env["SERVER_BROWSER_PASSWORD"] ?? "";
+	const names = basicAuthEnvNames(origin);
+	const username = env[names.username];
+	const password = env[names.password] ?? "";
 	if (!username) {
-		console.error(`${BASIC_AUTH_USERNAME_ENV} is empty`);
+		console.error(`${names.username} is empty`);
 		return 2;
 	}
 	const response = await fetch(url, {
 		method: "POST",
 		headers: { "content-type": "application/json" },
 		body: JSON.stringify({
+			origin,
 			username,
 			password
 		})
@@ -704,7 +717,7 @@ var runBasicAuthCommand = async (args, env = process.env) => {
 		console.log("The browser has the credentials. Open the page again.");
 		return 0;
 	}
-	console.error(response.status === 404 ? "That address expired or was used. Open the page again for a new one." : `The browser service did not answer (${response.status || response.error?.message}).`);
+	console.error(response.status === 404 ? "That address expired, was used, or is for another origin. Open the page again for a new one." : `The browser service did not answer (${response.status || response.error?.message}).`);
 	return 1;
 };
 // src/inspector-format.js

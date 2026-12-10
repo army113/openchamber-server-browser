@@ -8,6 +8,7 @@ import {
   BASIC_AUTH_PASSWORD_ENV,
   BASIC_AUTH_USERNAME_ENV,
   authNoticeText,
+  basicAuthEnvNames,
   createBasicAuthStore,
   parseBasicAuthEntry,
   runBasicAuthCommand,
@@ -96,10 +97,21 @@ test("looks up handed-over credentials before config ones, and forgets refused o
     challenge.id,
     "one open address per origin",
   );
-  assert.equal(store.accept(challenge.id, { username: "", password: "p" }), null);
-  assert.equal(store.accept(challenge.id, { username: "ada", password: "p" }), "https://a.example");
   assert.equal(
-    store.accept(challenge.id, { username: "ada", password: "p" }),
+    store.accept(challenge.id, { origin: "https://a.example", username: "", password: "p" }),
+    null,
+  );
+  assert.equal(
+    store.accept(challenge.id, { origin: "https://b.example", username: "ada", password: "p" }),
+    null,
+    "an address takes only its own origin",
+  );
+  assert.equal(
+    store.accept(challenge.id, { origin: "https://a.example", username: "ada", password: "p" }),
+    "https://a.example",
+  );
+  assert.equal(
+    store.accept(challenge.id, { origin: "https://a.example", username: "ada", password: "p" }),
     null,
     "an address works once",
   );
@@ -122,7 +134,11 @@ test("keeps handed-over credentials in the chat that asked, and drops them when 
     other.challenge("https://a.example").id,
     "each chat gets its own address",
   );
-  store.accept(asking.challenge("https://a.example").id, { username: "ada", password: "p" });
+  store.accept(asking.challenge("https://a.example").id, {
+    origin: "https://a.example",
+    username: "ada",
+    password: "p",
+  });
   assert.equal(asking.lookup("https://a.example").from, "user");
   assert.equal(other.lookup("https://a.example"), null, "another chat does not get them");
 
@@ -130,7 +146,7 @@ test("keeps handed-over credentials in the chat that asked, and drops them when 
   asking.close();
   assert.equal(asking.lookup("https://a.example"), null);
   assert.equal(
-    store.accept(pending.id, { username: "ada", password: "p" }),
+    store.accept(pending.id, { origin: "https://b.example", username: "ada", password: "p" }),
     null,
     "a closed browser takes nothing",
   );
@@ -151,7 +167,19 @@ test("expires an unused intake address", () => {
   store.setIntakeBase("http://127.0.0.1:9");
   const { id } = store.scope().challenge("https://a.example");
   time = 16 * 60_000;
-  assert.equal(store.accept(id, { username: "u", password: "p" }), null);
+  assert.equal(
+    store.accept(id, { origin: "https://a.example", username: "u", password: "p" }),
+    null,
+  );
+});
+
+test("gives each origin its own env names", () => {
+  const a = basicAuthEnvNames("https://a.example");
+  assert.match(a.username, new RegExp(`^${BASIC_AUTH_USERNAME_ENV}_[0-9A-F]{32}$`));
+  assert.match(a.password, new RegExp(`^${BASIC_AUTH_PASSWORD_ENV}_[0-9A-F]{32}$`));
+  assert.ok(a.username.length <= 64 && a.password.length <= 64);
+  assert.equal(a.username.slice(-32), a.password.slice(-32));
+  assert.notEqual(basicAuthEnvNames("https://b.example").username, a.username);
 });
 
 test("names the origin and the command in the notice", () => {
@@ -162,13 +190,14 @@ test("names the origin and the command in the notice", () => {
     entryPath: "/ext/service/main.js",
     rejected: false,
   });
+  const env = basicAuthEnvNames("https://a.example");
   assert.match(text, /^https:\/\/a\.example asks/);
   assert.match(text, /openchamber_secret/);
   assert.match(
     text,
-    /\["\/ext\/service\/main\.js","basic-auth","http:\/\/127\.0\.0\.1:9\/basic-auth\/x"\]/,
+    /\["\/ext\/service\/main\.js","basic-auth","https:\/\/a\.example","http:\/\/127\.0\.0\.1:9\/basic-auth\/x"\]/,
   );
-  assert.match(text, new RegExp(`${BASIC_AUTH_USERNAME_ENV} and ${BASIC_AUTH_PASSWORD_ENV}`));
+  assert.ok(text.includes(`${env.username} and ${env.password}`));
   assert.match(
     authNoticeText({ origin: "https://a.example", intakeUrl: null, rejected: true }),
     /refused.*config\.json/,
@@ -199,10 +228,9 @@ test("takes credentials on the one-time route without the bearer, and from no br
   });
   assert.equal(unknown.status, 404);
 
-  const code = await runBasicAuthCommand([url], {
-    [BASIC_AUTH_USERNAME_ENV]: "ada",
-    [BASIC_AUTH_PASSWORD_ENV]: "pw",
-  });
+  const a = basicAuthEnvNames("https://a.example");
+  const aEnv = { [a.username]: "ada", [a.password]: "pw" };
+  const code = await runBasicAuthCommand(["https://a.example", url], aEnv);
   assert.equal(code, 0);
   assert.deepEqual(scope.lookup("https://a.example"), {
     username: "ada",
@@ -210,11 +238,36 @@ test("takes credentials on the one-time route without the bearer, and from no br
     from: "user",
   });
   assert.equal(
-    await runBasicAuthCommand([url], { [BASIC_AUTH_USERNAME_ENV]: "ada" }),
+    await runBasicAuthCommand(["https://a.example", url], aEnv),
     1,
     "the address was used",
   );
-  assert.equal(await runBasicAuthCommand(["https://elsewhere.example/basic-auth/x"], {}), 2);
+  assert.equal(
+    await runBasicAuthCommand(
+      ["https://a.example", "https://elsewhere.example/basic-auth/x"],
+      aEnv,
+    ),
+    2,
+  );
+  assert.equal(
+    await runBasicAuthCommand(["https://a.example/path", url], aEnv),
+    2,
+    "an origin, not a URL",
+  );
+
+  // A's credentials are still in the environment when B asks.
+  const b = scope.challenge("https://b.example");
+  assert.equal(
+    await runBasicAuthCommand(["https://b.example", b.url], aEnv),
+    2,
+    "B's env names are empty",
+  );
+  assert.equal(
+    await runBasicAuthCommand(["https://a.example", b.url], aEnv),
+    1,
+    "B's address refuses A's origin",
+  );
+  assert.equal(scope.lookup("https://b.example"), null, "B gets nothing");
 });
 
 let chromePath = null;
@@ -294,7 +347,7 @@ test(
 
     const intakeId = () =>
       /\/basic-auth\/([\w-]{43})/.exec(runtime.consoleProblems(denied.tabId)[0].message)[1];
-    store.accept(intakeId(), { username: "ada", password: "wrong" });
+    store.accept(intakeId(), { origin, username: "ada", password: "wrong" });
     const refused = await runtime.perform("browser.open", {
       url: `${origin}/`,
       tabId: denied.tabId,
@@ -303,7 +356,7 @@ test(
     assert.match(refused.consoleProblems?.[0]?.message ?? "", /refused/);
     assert.equal(scope.lookup(origin), null, "refused credentials are forgotten");
 
-    store.accept(intakeId(), { username: "ada", password: "pw" });
+    store.accept(intakeId(), { origin, username: "ada", password: "pw" });
     const granted = await runtime.perform("browser.open", {
       url: `${origin}/`,
       tabId: denied.tabId,
